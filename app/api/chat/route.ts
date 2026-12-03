@@ -38,9 +38,11 @@ function envInt(name: string, fallback: number): number {
   const v = Number.parseInt(process.env[name] ?? "", 10);
   return Number.isFinite(v) && v > 0 ? v : fallback;
 }
-const SEARCH_MAX_RESULTS = envInt("SEARCH_MAX_RESULTS", 4);
-const DOC_CHARS_TOP = envInt("DOC_CHARS_TOP", 1800); // 上位 2 件は本文をこの文字数まで
-const DOC_CHARS_OTHER = envInt("DOC_CHARS_OTHER", 500); // それ以外は抜粋のみ
+const SEARCH_MAX_RESULTS = envInt("SEARCH_MAX_RESULTS", 5);
+// "advanced" は 1 回 2 クレジット（無料枠で月 約 500 回）だが、日本語の検索精度が大きく上がる。
+// "basic" にすると 1 回 1 クレジット（月 約 1,000 回）。
+const SEARCH_DEPTH = process.env.SEARCH_DEPTH === "basic" ? "basic" : "advanced";
+const DOC_CHARS = envInt("DOC_CHARS", 1500); // 1 ページあたりの抜粋の最大文字数
 const HISTORY_MESSAGES = envInt("LLM_HISTORY_MESSAGES", 6);
 const HISTORY_CHARS = envInt("LLM_HISTORY_CHARS", 2500);
 const MAX_COMPLETION_TOKENS = envInt("MAX_COMPLETION_TOKENS", 1800);
@@ -87,6 +89,8 @@ function commonRules() {
     `- 回答の根拠は、このメッセージの最後に付く【${MUNICIPALITY}役場サイトの検索結果】だけです。検索結果に書かれていない金額・日付・要件・電話番号を推測で書かないでください。`,
     `- 検索結果で答えが確認できない場合は、そのことを正直に伝え、${MUNICIPALITY}役場の担当課（検索結果に連絡先があればそれ。なければ役場の公式サイトの問い合わせ先）へ確認するよう案内してください。`,
     "- 出典は本文中に [ページ名](URL) の形で 1〜2 個だけ添えてください。URL は検索結果にあるものだけを使い、作らないでください。",
+    "- 電話番号・URL・メールアドレス・部署名は、検索結果に書かれているものだけを書いてください。「015-xxxx-xxxx」のような仮の値や、推測した URL・部署名は絶対に書かないでください。分からなければ「役場の公式サイトでご確認ください」とだけ書いてください。",
+    "- 検索結果の中に質問と関係のないページが混じっていても、それは無視してください。",
     "- 地区・年齢・世帯などによって答えが変わる場合（ごみの収集日の地区別、対象年齢など）は、該当しそうなものを示したうえで、必要なら「お住まいの地区はどちらですか？」のように一つだけ聞き返してください。",
   ];
 }
@@ -140,19 +144,20 @@ function buildQuery(messages: ChatMessage[], mode: Mode): string {
     const prev = userTexts[userTexts.length - 2];
     q = last.length < 20 && prev ? `${prev} ${last}` : last;
   }
-  q = q.replace(/\s+/g, " ").slice(-300);
+  q = toKeywords(q).slice(-300);
   return q.includes(MUNICIPALITY) ? q : `${MUNICIPALITY} ${q}`;
 }
 
-// 本文から、ページ上部のメニューなどの定型部分をできるだけ飛ばす
-function trimBody(raw: string, title: string, max: number): string {
-  let text = raw.replace(/\n{3,}/g, "\n\n").trim();
-  const head = title.split(/[／|｜]/)[0].trim();
-  if (head) {
-    const idx = text.indexOf(head, 50);
-    if (idx > 0 && idx < text.length / 2) text = text.slice(idx);
-  }
-  return text.length > max ? `${text.slice(0, max)}…` : text;
+// 話し言葉の質問を検索向けのキーワードに寄せる（「〜を知りたい」「教えて」などを外す）
+function toKeywords(text: string): string {
+  return text
+    .replace(/[？?！!。、,.「」『』（）()]/g, " ")
+    .replace(
+      /(について|を知りたい|が知りたい|知りたい|を教えてください|教えてください|を教えて|教えて|はどこで|はいつ|はどう|ですか|でしょうか|ください|したいとき|したい|ありますか|ある|には|とは|の方法|方法)/g,
+      " ",
+    )
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 async function searchSite(query: string, apiKey: string, signal: AbortSignal): Promise<Doc[]> {
@@ -162,11 +167,10 @@ async function searchSite(query: string, apiKey: string, signal: AbortSignal): P
     headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
     body: JSON.stringify({
       query,
-      search_depth: "basic", // 1 回 1 クレジット（無料枠は月 1,000 クレジット）
+      search_depth: SEARCH_DEPTH,
+      ...(SEARCH_DEPTH === "advanced" ? { chunks_per_source: 3 } : {}),
       max_results: SEARCH_MAX_RESULTS,
       include_domains: ALLOWED_DOMAINS,
-      include_raw_content: "text",
-      country: "japan",
     }),
   });
   if (!res.ok) {
@@ -175,19 +179,19 @@ async function searchSite(query: string, apiKey: string, signal: AbortSignal): P
     throw new Error(res.status === 429 || res.status === 432 ? "search_quota" : "search_failed");
   }
   const data = (await res.json()) as {
-    results?: { url?: string; title?: string; content?: string; raw_content?: string | null }[];
+    results?: { url?: string; title?: string; content?: string; score?: number }[];
   };
   const docs: Doc[] = [];
   for (const r of data.results ?? []) {
     const url = r.url && safeCitationUrl(r.url);
     if (!url || !isAllowedUrl(url)) continue; // 念のため許可ドメイン以外は捨てる
     const title = (r.title ?? "").trim() || url;
-    const top = docs.length < 2;
-    const body =
-      top && r.raw_content
-        ? trimBody(r.raw_content, title, DOC_CHARS_TOP)
-        : (r.content ?? "").slice(0, DOC_CHARS_OTHER);
-    docs.push({ url, title, text: body });
+    const body = (r.content ?? "").trim();
+    docs.push({
+      url,
+      title,
+      text: body.length > DOC_CHARS ? `${body.slice(0, DOC_CHARS)}…` : body,
+    });
   }
   return docs;
 }
@@ -333,6 +337,7 @@ export async function POST(req: Request) {
     async start(controller) {
       let buffer = "";
       let wrote = false;
+      let answer = "";
       try {
         while (true) {
           const { done, value } = await reader.read();
@@ -363,6 +368,7 @@ export async function POST(req: Request) {
             const content = chunk.choices?.[0]?.delta?.content;
             if (content) {
               wrote = true;
+              answer += content;
               controller.enqueue(encoder.encode(content));
             }
           }
@@ -370,13 +376,15 @@ export async function POST(req: Request) {
         if (!wrote) {
           controller.enqueue(encoder.encode("回答を作成できませんでした。もう一度お試しください。"));
         }
-        // 検索で参照したページを末尾に出典として付ける
-        if (docs.length > 0) {
-          const list = docs
-            .slice(0, 3)
-            .map((d) => `[${linkLabel(d)}](${d.url})`)
-            .join(" · ");
+        // 回答が本文中でリンクしたページだけを「参考にしたページ」として付ける。
+        // リンクがない場合は、検索で見つかった上位ページを「関連しそうなページ」として示す。
+        const cited = docs.filter((d) => answer.includes(d.url));
+        if (cited.length > 0) {
+          const list = cited.slice(0, 3).map((d) => `[${linkLabel(d)}](${d.url})`).join(" · ");
           controller.enqueue(encoder.encode(`\n\n参考にしたページ: ${list}`));
+        } else if (docs.length > 0) {
+          const list = docs.slice(0, 2).map((d) => `[${linkLabel(d)}](${d.url})`).join(" · ");
+          controller.enqueue(encoder.encode(`\n\n検索で見つかったページ: ${list}`));
         }
       } catch (err) {
         console.error(err);
