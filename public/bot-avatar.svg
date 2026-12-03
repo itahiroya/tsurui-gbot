@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 80" width="80" height="80">
+  <circle cx="40" cy="40" r="40" fill="#1f3a5f"/>
+  <circle cx="40" cy="22" r="7" fill="#d7263d"/>
+  <text x="40" y="58" text-anchor="middle" font-family="'Noto Sans JP','Hiragino Sans','Yu Gothic',sans-serif" font-size="30" font-weight="700" fill="#ffffff">鶴</text>
+</svg>
